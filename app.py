@@ -27,7 +27,7 @@ ASSETS_DIR = BASE_DIR
 
 LTL_QTY_PATH = ASSETS_DIR / "LTL_qty_updated_7.28.26.xlsx"
 RDC_LIST_PATH = ASSETS_DIR / "RDC_list.xlsx"
-CARRIER_MAP_PATH = ASSETS_DIR / "Carrier List 2026 Rev 10.27.26.xlsx"
+CARRIER_MAP_PATH = ASSETS_DIR / "Carrier List 2026 Rev 11.12.26.xlsx"
 CUBE_PATH = ASSETS_DIR / "Cube_mapping.xlsx"
 BOL_TEMPLATE_PATH = ASSETS_DIR / "BOL_RDC_template.docx"
 MANIFEST_TEMPLATE_PATH = ASSETS_DIR / "Master Manifest_template.docx"
@@ -42,7 +42,7 @@ STACKABLE_MATERIAL_INDEX = {
     material: index
     for index, material in enumerate(sorted(STACKABLE_MATERIALS))
 }
-TRUCK_ANALYSIS_VERSION = 7
+TRUCK_ANALYSIS_VERSION = 8
 TRUCK_SPLIT_COLUMNS = [
     "SID",
     "DN#",
@@ -612,6 +612,76 @@ def _assign_floor_units_by_truck(split_rows):
     return floor_units
 
 
+def _split_single_overweight_line(order_row, weight_limit):
+    order_quantity = pd.to_numeric(order_row.get("Order Quantity"), errors="coerce")
+    case_pallet = pd.to_numeric(order_row.get("Case_Pallet"), errors="coerce")
+    gross_weight_kg = pd.to_numeric(order_row.get("Gross weight"), errors="coerce")
+    if (
+        pd.isna(order_quantity)
+        or pd.isna(case_pallet)
+        or pd.isna(gross_weight_kg)
+        or order_quantity <= 0
+        or case_pallet <= 0
+        or gross_weight_kg < 0
+    ):
+        return None
+
+    original_pallets = int(np.ceil(order_quantity / case_pallet))
+    if original_pallets < 2:
+        return None
+
+    material = str(order_row.get("Material", ""))
+    max_pallets_per_truck = (
+        MAX_FLOOR_UNITS_PER_TRUCK * 2
+        if material in STACKABLE_MATERIALS
+        else MAX_FLOOR_UNITS_PER_TRUCK
+    )
+    cube_per_pallet = pd.to_numeric(order_row.get("Cube_sku"), errors="coerce")
+    if pd.isna(cube_per_pallet):
+        cube_per_pallet = 0
+
+    remaining_quantity = float(order_quantity)
+    split_lines = []
+    while remaining_quantity > 0:
+        remaining_pallets = int(np.ceil(remaining_quantity / case_pallet))
+        max_candidate_pallets = min(
+            remaining_pallets,
+            max_pallets_per_truck
+        )
+        selected_line = None
+        for pallet_count in range(max_candidate_pallets, 0, -1):
+            quantity = min(remaining_quantity, pallet_count * case_pallet)
+            actual_pallets = int(np.ceil(quantity / case_pallet))
+            gross_kg = gross_weight_kg * quantity / order_quantity
+            weight_lbs = gross_kg * 2.205 + actual_pallets * 46
+            floor_units = (
+                int(np.ceil(actual_pallets / 2))
+                if material in STACKABLE_MATERIALS
+                else actual_pallets
+            )
+            if (
+                weight_lbs <= weight_limit
+                and floor_units <= MAX_FLOOR_UNITS_PER_TRUCK
+            ):
+                selected_line = {
+                    "Order Quantity": quantity,
+                    "Gross weight": gross_kg,
+                    "Pallet_qty": actual_pallets,
+                    "Weight (lbs)": weight_lbs,
+                    "Cube_po": int(round(cube_per_pallet * actual_pallets))
+                }
+                break
+
+        if selected_line is None:
+            return None
+        split_lines.append(selected_line)
+        remaining_quantity -= selected_line["Order Quantity"]
+        if np.isclose(remaining_quantity, 0):
+            remaining_quantity = 0
+
+    return split_lines if len(split_lines) > 1 else None
+
+
 def build_truck_split_output(order_weights, planex_pairs, ambiguous_pos, truck_summary):
     missing_columns = [
         column for column in TRUCK_SPLIT_INPUT_COLUMNS
@@ -634,12 +704,63 @@ def build_truck_split_output(order_weights, planex_pairs, ambiguous_pos, truck_s
     )
 
     summary_by_sid = truck_summary.set_index("Shipment ID")
+    split_rows["_pallet_split"] = False
+    split_rows["Truck"] = pd.NA
+    rows_to_remove = []
+    pallet_split_rows = []
+    for shipment_id, sid_rows in split_rows[
+        split_rows["Shipment ID"].notna()
+    ].groupby("Shipment ID", sort=False):
+        if (
+            len(sid_rows) != 1
+            or shipment_id not in summary_by_sid.index
+            or summary_by_sid.loc[shipment_id, "Status"] != "Overweight"
+        ):
+            continue
+
+        weight_limit = summary_by_sid.loc[shipment_id, "Weight limit (lbs)"]
+        if pd.isna(weight_limit):
+            continue
+        order_index = sid_rows.index[0]
+        split_lines = _split_single_overweight_line(
+            sid_rows.iloc[0],
+            int(weight_limit)
+        )
+        if split_lines is None:
+            continue
+
+        rows_to_remove.append(order_index)
+        for truck_number, split_line in enumerate(split_lines, start=1):
+            split_row = split_rows.loc[order_index].copy()
+            for column, value in split_line.items():
+                split_row[column] = value
+            split_row["_pallet_split"] = True
+            split_row["Truck"] = f"Truck {truck_number}"
+            pallet_split_rows.append(split_row)
+
+    if rows_to_remove:
+        split_rows = pd.concat(
+            [
+                split_rows.drop(index=rows_to_remove),
+                pd.DataFrame(pallet_split_rows)
+            ],
+            ignore_index=True
+        )
+
     truck_assignments = pd.Series(index=split_rows.index, dtype="object")
 
     for shipment_id, sid_rows in split_rows[
         split_rows["Shipment ID"].notna()
     ].groupby("Shipment ID", sort=False):
-        truck_names = {row_index: "Truck 1" for row_index in sid_rows.index}
+        is_pallet_split = sid_rows["_pallet_split"].all()
+        truck_names = {
+            row_index: (
+                split_rows.loc[row_index, "Truck"]
+                if is_pallet_split
+                else "Truck 1"
+            )
+            for row_index in sid_rows.index
+        }
         if shipment_id in summary_by_sid.index:
             shipment_summary = summary_by_sid.loc[shipment_id]
             needs_weight_split = shipment_summary["Status"] == "Overweight"
@@ -647,7 +768,9 @@ def build_truck_split_output(order_weights, planex_pairs, ambiguous_pos, truck_s
                 pd.notna(shipment_summary["Total FUs"])
                 and shipment_summary["Total FUs"] > MAX_FLOOR_UNITS_PER_TRUCK
             )
-            if needs_weight_split or needs_floor_unit_split:
+            if (
+                needs_weight_split or needs_floor_unit_split
+            ) and not is_pallet_split:
                 remaining_rows = list(sid_rows.index)
                 truck_number = 1
                 weight_limit = shipment_summary["Weight limit (lbs)"]
@@ -1555,8 +1678,9 @@ if has_current_analysis:
     st.subheader("Truck split order lines")
     st.caption(
         "Loads that exceed their weight limit or 24 Floor Units are repacked from whole "
-        "order lines. The split prioritizes maximizing truck weight without exceeding "
-        "either limit. BOTH TL/INT weight reviews remain flagged for Customer Service."
+        "order lines. A single overweight order line is split by pallet quantities when "
+        "possible. The split prioritizes maximizing truck weight without exceeding either "
+        "limit. BOTH TL/INT weight reviews remain flagged for Customer Service."
     )
     if not truck_split_output.empty:
         unassigned_rows = truck_split_output["Truck"].eq("Unassigned").sum()
