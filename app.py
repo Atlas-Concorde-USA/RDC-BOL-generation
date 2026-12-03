@@ -521,6 +521,96 @@ def build_planex_po_pairs(df_planex):
     ).drop_duplicates()
 
 
+def build_planex_update_issues(
+    original_planex,
+    updated_planex,
+    relevant_purchase_orders=None
+):
+    issue_columns = [
+        "Record Type",
+        "Purchase Order No",
+        "Previous SID",
+        "Current SID",
+        "Issue"
+    ]
+    old_pairs = build_planex_po_pairs(original_planex)
+    new_pairs = build_planex_po_pairs(updated_planex)
+    if relevant_purchase_orders is not None:
+        old_pairs = old_pairs[
+            old_pairs["Purchase order no."].isin(relevant_purchase_orders)
+        ]
+    current_sids_by_po = new_pairs.groupby("Purchase order no.")[
+        "Shipment ID"
+    ].agg(lambda values: sorted(set(values)))
+
+    issues = []
+    for purchase_order in sorted(old_pairs["Purchase order no."].unique()):
+        previous_sids = sorted(
+            old_pairs.loc[
+                old_pairs["Purchase order no."].eq(purchase_order),
+                "Shipment ID"
+            ].unique()
+        )
+        current_sids = current_sids_by_po.get(purchase_order, [])
+        if not current_sids:
+            issues.append({
+                "Record Type": "PO association",
+                "Purchase Order No": purchase_order,
+                "Previous SID": ", ".join(previous_sids),
+                "Current SID": "",
+                "Issue": "Previously assigned PO has no SID in updated Vendor Planex"
+            })
+        elif len(current_sids) > 1 and set(current_sids) != set(previous_sids):
+            issues.append({
+                "Record Type": "PO association",
+                "Purchase Order No": purchase_order,
+                "Previous SID": ", ".join(previous_sids),
+                "Current SID": ", ".join(current_sids),
+                "Issue": "PO maps to multiple SIDs in updated Vendor Planex"
+            })
+
+    previously_accepted_sids = set(
+        original_planex.loc[
+            original_planex["Shipment Status"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .eq("accepted"),
+            "Shipment ID"
+        ].dropna().astype(str).str.strip()
+    ) & set(old_pairs["Shipment ID"])
+    updated_status = updated_planex.copy()
+    updated_status["Shipment ID"] = updated_status["Shipment ID"].fillna("").astype(str).str.strip()
+    updated_status["Shipment Status"] = (
+        updated_status["Shipment Status"].fillna("").astype(str).str.strip()
+    )
+    for shipment_id in sorted(previously_accepted_sids):
+        matching_rows = updated_status[
+            updated_status["Shipment ID"].eq(shipment_id)
+        ]
+        statuses = sorted(
+            set(matching_rows["Shipment Status"].tolist())
+        )
+        if not statuses:
+            issue = "Previously Accepted SID is missing from updated Vendor Planex"
+            current_status = ""
+        elif any(status.lower() != "accepted" for status in statuses):
+            current_status = ", ".join(status or "Blank status" for status in statuses)
+            issue = "Previously Accepted SID is no longer Accepted"
+        else:
+            continue
+        issues.append({
+            "Record Type": "Shipment status",
+            "Purchase Order No": "",
+            "Previous SID": shipment_id,
+            "Current SID": shipment_id if statuses else "",
+            "Issue": issue + (f" (current status: {current_status})" if statuses else "")
+        })
+
+    return pd.DataFrame(issues, columns=issue_columns)
+
+
 def _pack_order_lines(
     line_weights,
     materials,
@@ -1255,16 +1345,41 @@ def load_reference_files():
 # =========================================================
 # CORE PROCESSING
 # =========================================================
-def process_bol_files(planex_files, order_files=None, completed_orders=None):
+def process_bol_files(
+    planex_files,
+    order_files=None,
+    completed_orders=None,
+    original_planex_files=None
+):
     ltl_qty_df, rdc_list_df, carrier_df, df_cube = load_reference_files()
 
-    df_upload_planex = read_multiple_planex_csv(planex_files)
+    updated_planex_all = read_multiple_planex_csv(
+        planex_files,
+        accepted_only=False
+    )
+    df_upload_planex = updated_planex_all[
+        updated_planex_all["Shipment Status"].eq("Accepted")
+    ].copy()
+    original_planex_all = None
+    if original_planex_files:
+        original_planex_all = read_multiple_planex_csv(
+            original_planex_files,
+            accepted_only=False
+        )
+
     if completed_orders is not None:
         df_upload = completed_orders.copy()
     else:
         df_upload = read_multiple_open_orders_excel(order_files)
     for column in ["Purchase order no.", "Customer", "Material"]:
         df_upload[column] = df_upload[column].map(_normalize_open_order_value)
+    planex_update_issues = pd.DataFrame()
+    if original_planex_all is not None:
+        planex_update_issues = build_planex_update_issues(
+            original_planex_all,
+            updated_planex_all,
+            set(df_upload["Purchase order no."].dropna())
+        )
 
     if "SID" not in df_upload.columns:
         df_upload["SID"] = pd.NA
@@ -1288,7 +1403,7 @@ def process_bol_files(planex_files, order_files=None, completed_orders=None):
         on="Purchase order no.",
         how="left"
     )
-    df_upload["SID"] = df_upload["Planex SID"].fillna(df_upload["SID"])
+    df_upload["SID"] = df_upload["Planex SID"]
     df_upload.loc[
         df_upload["Purchase order no."].isin(ambiguous_pos),
         "SID"
@@ -1386,7 +1501,15 @@ def process_bol_files(planex_files, order_files=None, completed_orders=None):
     df_bol["Order Quantity"] = df_bol["Order Quantity"].astype(int)
     df_bol["Pallet_qty"] = df_bol["Pallet_qty"].astype(int)
 
-    return df_bol, upload_merged, df_upload, df_upload_planex, df_copy, merged_df
+    return (
+        df_bol,
+        upload_merged,
+        df_upload,
+        df_upload_planex,
+        df_copy,
+        merged_df,
+        planex_update_issues
+    )
 
 
 # =========================================================
@@ -1571,6 +1694,7 @@ with st.sidebar:
     **Upload these files:**
     1. Vendor Planex export CSV file(s)
     2. RDC Open Orders Excel file(s)
+    3. Updated Vendor Planex CSV file(s) before BOL generation
 
     **Bundled in the app:**
     - LTL qty mapping
@@ -1886,14 +2010,29 @@ if completed_truck_file is not None:
         st.exception(e)
 
 st.subheader("Step 3: Generate BOL files")
+st.caption(
+    "Upload the latest Vendor Planex export. Its current PO-to-SID associations and "
+    "Accepted status will be used for document generation; the completed truck split "
+    "continues to provide truck assignments and DN# values."
+)
+generation_planex_files = st.file_uploader(
+    "Updated Vendor Planex CSV files for BOL generation",
+    type=["csv"],
+    accept_multiple_files=True,
+    key="generation_planex_files"
+)
 run = st.button(
     "Generate BOL Files",
-    disabled=not has_current_analysis or not completed_workbook_ready
+    disabled=(
+        not has_current_analysis
+        or not completed_workbook_ready
+        or not generation_planex_files
+    )
 )
 
 if run:
-    if not planex_files:
-        st.warning("Please upload at least one Vendor Planex CSV.")
+    if not generation_planex_files:
+        st.warning("Please upload the updated Vendor Planex CSV file(s) for BOL generation.")
         st.stop()
 
     if not order_files:
@@ -1907,15 +2046,30 @@ if run:
                     f"Skipping {len(completed_order_issues)} incomplete order line(s); "
                     "generating BOLs for the remaining complete lines."
                 )
-            df_bol, upload_merged, df_upload, df_upload_planex, df_copy, merged_df = process_bol_files(
-                planex_files,
-                completed_orders=completed_orders
+            (
+                df_bol,
+                upload_merged,
+                df_upload,
+                df_upload_planex,
+                df_copy,
+                merged_df,
+                planex_update_issues
+            ) = process_bol_files(
+                generation_planex_files,
+                completed_orders=completed_orders,
+                original_planex_files=planex_files
             )
             doc_buffers = generate_documents(df_bol, upload_merged)
             zip_buffer = create_zip_from_docs(doc_buffers)
             excel_report = create_excel_report(df_bol, upload_merged)
 
         st.success(f"Done. Generated {len(doc_buffers)} shipment document(s).")
+        if not planex_update_issues.empty:
+            st.warning(
+                f"{len(planex_update_issues)} change(s) from the original Vendor Planex "
+                "need review. BOLs use current Accepted shipments and PO-to-SID matches."
+            )
+            st.dataframe(planex_update_issues, use_container_width=True)
 
         docx_generated = len(doc_buffers)
         unique_sids = df_upload["SID"].dropna().nunique()
