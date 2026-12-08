@@ -392,16 +392,19 @@ def read_completed_truck_split_excel(uploaded_file):
         "Purchase Order No": "Purchase order no.",
         "Gross weight (kg)": "Gross weight"
     })
+    if "Gross weight" not in df_orders.columns and "Gross weight (lbs)" not in df_orders.columns:
+        raise ValueError(
+            "The completed truck split workbook must include either 'Gross weight (kg)' "
+            "or 'Gross weight (lbs)'."
+        )
 
     required_columns = [
-        "SID",
         "DN#",
         "Truck",
         "Purchase order no.",
         "Customer",
         "Material",
-        "Order Quantity",
-        "Gross weight"
+        "Order Quantity"
     ]
     missing_columns = [
         column for column in required_columns
@@ -424,6 +427,8 @@ def read_completed_truck_split_excel(uploaded_file):
         raise ValueError("The completed truck split workbook has no order lines.")
 
     for column in ["SID", "DN#", "Truck"]:
+        if column not in df_orders.columns:
+            df_orders[column] = pd.NA
         df_orders[column] = df_orders[column].map(_normalize_open_order_value)
         df_orders[column] = df_orders[column].mask(
             df_orders[column].astype("string").str.strip().str.lower().isin(
@@ -432,19 +437,20 @@ def read_completed_truck_split_excel(uploaded_file):
         )
     for column in ["Customer", "Material"]:
         df_orders[column] = df_orders[column].map(_normalize_open_order_value)
+    if "Name 1" in df_orders.columns:
+        df_orders["Name 1"] = df_orders["Name 1"].map(
+            _normalize_open_order_value
+        )
 
-    missing_sid = df_orders["SID"].isna()
     missing_truck = (
         df_orders["Truck"].isna()
-        | df_orders["Truck"].str.lower().eq("unassigned")
+        | df_orders["Truck"].str.lower().str.startswith("unassigned", na=False)
     )
     missing_dn = df_orders["DN#"].isna()
-    incomplete_rows = missing_sid | missing_truck | missing_dn
+    incomplete_rows = missing_truck | missing_dn
     issues = []
     for row_index in df_orders.index[incomplete_rows]:
         missing_fields = []
-        if missing_sid.loc[row_index]:
-            missing_fields.append("SID")
         if missing_truck.loc[row_index]:
             missing_fields.append("assigned Truck")
         if missing_dn.loc[row_index]:
@@ -457,29 +463,49 @@ def read_completed_truck_split_excel(uploaded_file):
             "Issue": "Missing " + ", ".join(missing_fields)
         })
 
-    valid_orders = df_orders.loc[~incomplete_rows].copy()
+    group_columns = ["SID", "Truck", "Customer"]
+    if "Name 1" in df_orders.columns:
+        group_columns.append("Name 1")
+    df_orders["_truck_split_group"] = df_orders.groupby(
+        group_columns,
+        dropna=False,
+        sort=False
+    ).ngroup()
 
-    valid_orders["Gross weight"] = pd.to_numeric(
-        valid_orders["Gross weight"],
+    matching_orders = df_orders.loc[~missing_truck].copy()
+    matching_orders["Order Quantity"] = pd.to_numeric(
+        matching_orders["Order Quantity"],
         errors="coerce"
     )
+    valid_orders = df_orders.loc[~incomplete_rows].copy()
     valid_orders["Order Quantity"] = pd.to_numeric(
         valid_orders["Order Quantity"],
         errors="coerce"
     )
-    if (
-        valid_orders["Gross weight"].isna().any()
-        or valid_orders["Order Quantity"].isna().any()
-    ):
+    if valid_orders["Order Quantity"].isna().any():
         raise ValueError(
-            "The completed truck split workbook contains invalid gross weight or order quantity values."
+            "The completed truck split workbook contains invalid order quantity values."
+        )
+    weight_column = (
+        "Gross weight"
+        if "Gross weight" in valid_orders.columns
+        else "Gross weight (lbs)"
+    )
+    valid_orders[weight_column] = pd.to_numeric(
+        valid_orders[weight_column],
+        errors="coerce"
+    )
+    if valid_orders[weight_column].isna().any():
+        raise ValueError(
+            "The completed truck split workbook contains invalid gross weight values."
         )
     return (
         valid_orders.reset_index(drop=True),
         pd.DataFrame(
             issues,
             columns=["Order line", "Purchase Order No", "SID", "Truck", "Issue"]
-        )
+        ),
+        matching_orders.reset_index(drop=True)
     )
 
 
@@ -614,6 +640,255 @@ def build_planex_update_issues(
         })
 
     return pd.DataFrame(issues, columns=issue_columns)
+
+
+def build_current_planex_po_issues(completed_orders, updated_planex):
+    issue_columns = ["Purchase Order No", "Shipment ID", "Issue"]
+    all_pairs = build_planex_po_pairs(updated_planex)
+    accepted_status = (
+        updated_planex["Shipment Status"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .eq("accepted")
+    )
+    accepted_pairs = build_planex_po_pairs(updated_planex.loc[accepted_status])
+    accepted_sid_counts = accepted_pairs.groupby(
+        "Purchase order no."
+    )["Shipment ID"].nunique()
+    all_sids_by_po = all_pairs.groupby("Purchase order no.")["Shipment ID"].agg(
+        lambda values: sorted(set(values))
+    )
+    statuses_by_sid = updated_planex.assign(
+        **{
+            "Shipment Status": updated_planex["Shipment Status"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+        }
+    ).groupby("Shipment ID")["Shipment Status"].agg(
+        lambda values: sorted(set(values))
+    )
+
+    issues = []
+    purchase_orders = sorted(
+        completed_orders["Purchase order no."].dropna().astype(str).unique()
+    )
+    for purchase_order in purchase_orders:
+        accepted_sid_count = int(accepted_sid_counts.get(purchase_order, 0))
+        if accepted_sid_count > 1:
+            issues.append({
+                "Purchase Order No": purchase_order,
+                "Shipment ID": ", ".join(
+                    accepted_pairs.loc[
+                        accepted_pairs["Purchase order no."].eq(purchase_order),
+                        "Shipment ID"
+                    ].unique()
+                ),
+                "Issue": "PO maps to multiple Accepted SIDs in updated Vendor Planex"
+            })
+            continue
+        if accepted_sid_count == 1:
+            continue
+
+        current_sids = all_sids_by_po.get(purchase_order, [])
+        if not current_sids:
+            issue = "PO not found in updated Vendor Planex"
+            shipment_ids = ""
+        else:
+            current_statuses = sorted({
+                status
+                for shipment_id in current_sids
+                for status in statuses_by_sid.get(shipment_id, [])
+            })
+            issue = "PO has no Accepted SID in updated Vendor Planex"
+            if current_statuses:
+                issue += " (current status: " + ", ".join(
+                    status or "Blank status"
+                    for status in current_statuses
+                ) + ")"
+            shipment_ids = ", ".join(current_sids)
+        issues.append({
+            "Purchase Order No": purchase_order,
+            "Shipment ID": shipment_ids,
+            "Issue": issue
+        })
+
+    return pd.DataFrame(issues, columns=issue_columns)
+
+
+def reconcile_truck_groups_to_planex(truck_rows, updated_planex):
+    issue_columns = [
+        "Truck",
+        "Previous SID",
+        "Purchase Order(s)",
+        "Truck Total Quantity",
+        "Candidate SID(s)",
+        "Issue"
+    ]
+
+    def shipment_candidates(planex_rows):
+        candidates = []
+        for shipment_id, rows in planex_rows.groupby("Shipment ID", dropna=True):
+            shipment_id = _normalize_open_order_value(shipment_id)
+            if pd.isna(shipment_id) or not shipment_id:
+                continue
+            pairs = build_planex_po_pairs(rows)
+            purchase_orders = frozenset(pairs["Purchase order no."].astype(str))
+            if not purchase_orders:
+                continue
+            quantities = pd.to_numeric(rows["Quantity"], errors="coerce").dropna().unique()
+            candidates.append({
+                "Shipment ID": shipment_id,
+                "Purchase Orders": purchase_orders,
+                "Quantity": float(quantities[0]) if len(quantities) == 1 else None
+            })
+        return candidates
+
+    all_candidates = shipment_candidates(updated_planex)
+    accepted_status = (
+        updated_planex["Shipment Status"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .eq("accepted")
+    )
+    accepted_candidates = shipment_candidates(updated_planex.loc[accepted_status])
+    statuses_by_sid = updated_planex.assign(
+        **{
+            "Shipment Status": updated_planex["Shipment Status"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+        }
+    ).groupby("Shipment ID")["Shipment Status"].agg(
+        lambda values: sorted(set(values))
+    )
+
+    group_matches = {}
+    group_candidates = {}
+    group_details = {}
+    for group_id, rows in truck_rows.groupby(
+        "_truck_split_group",
+        dropna=False,
+        sort=False
+    ):
+        purchase_orders = frozenset(
+            rows["Purchase order no."].dropna().astype(str).str.strip()
+        )
+        quantities = pd.to_numeric(rows["Order Quantity"], errors="coerce")
+        if quantities.isna().any():
+            total_quantity = None
+        else:
+            total_quantity = float(quantities.sum())
+
+        matching_candidates = []
+        if total_quantity is not None:
+            matching_candidates = [
+                candidate
+                for candidate in accepted_candidates
+                if (
+                    candidate["Purchase Orders"] == purchase_orders
+                    and candidate["Quantity"] is not None
+                    and np.isclose(
+                        candidate["Quantity"],
+                        total_quantity,
+                        rtol=0,
+                        atol=1e-9
+                    )
+                )
+            ]
+        matching_sids = sorted({
+            candidate["Shipment ID"]
+            for candidate in matching_candidates
+        })
+        group_candidates[group_id] = matching_sids
+        group_details[group_id] = {
+            "Truck": ", ".join(sorted(rows["Truck"].dropna().astype(str).unique())),
+            "Previous SID": ", ".join(sorted(rows["SID"].dropna().astype(str).unique())),
+            "Purchase Order(s)": ", ".join(sorted(purchase_orders)),
+            "PO Set": purchase_orders,
+            "Truck Total Quantity": total_quantity
+        }
+
+    groups_by_sid = {}
+    for group_id, shipment_ids in group_candidates.items():
+        for shipment_id in shipment_ids:
+            groups_by_sid.setdefault(shipment_id, []).append(group_id)
+
+    issues = []
+    for group_id, shipment_ids in group_candidates.items():
+        details = group_details[group_id]
+        issue = None
+        reported_sids = shipment_ids
+        if details["Truck Total Quantity"] is None:
+            issue = "Truck group has a missing or invalid Order Quantity"
+        elif not shipment_ids:
+            exact_po_candidates = [
+                candidate
+                for candidate in all_candidates
+                if candidate["Purchase Orders"] == details["PO Set"]
+            ]
+            exact_po_sids = sorted({
+                candidate["Shipment ID"]
+                for candidate in exact_po_candidates
+            })
+            if exact_po_sids:
+                reported_sids = exact_po_sids
+                candidate_details = []
+                for candidate in exact_po_candidates:
+                    shipment_id = candidate["Shipment ID"]
+                    statuses = ", ".join(
+                        status or "Blank status"
+                        for status in statuses_by_sid.get(shipment_id, [])
+                    ) or "Blank status"
+                    quantity = candidate["Quantity"]
+                    quantity_text = (
+                        f"{quantity:g}"
+                        if quantity is not None
+                        else "inconsistent"
+                    )
+                    candidate_details.append(
+                        f"{shipment_id} (status: {statuses}; quantity: {quantity_text})"
+                    )
+                issue = (
+                    "No Accepted shipment matches this truck group's PO set and total "
+                    "quantity; VPX candidates: " + "; ".join(candidate_details)
+                )
+            else:
+                issue = (
+                    "No updated Vendor Planex shipment has the same PO set"
+                )
+        elif len(shipment_ids) > 1:
+            issue = "Multiple Accepted Vendor Planex shipments match this truck group"
+        elif len(groups_by_sid[shipment_ids[0]]) > 1:
+            issue = "Accepted Vendor Planex shipment also matches another truck group"
+
+        if issue is None:
+            group_matches[group_id] = shipment_ids[0]
+            continue
+
+        issues.append({
+            "Truck": details["Truck"],
+            "Previous SID": details["Previous SID"],
+            "Purchase Order(s)": details["Purchase Order(s)"],
+            "Truck Total Quantity": details["Truck Total Quantity"],
+            "Candidate SID(s)": ", ".join(reported_sids),
+            "Issue": issue
+        })
+
+    return (
+        pd.DataFrame(
+            [
+                {"_truck_split_group": group_id, "Resolved SID": shipment_id}
+                for group_id, shipment_id in group_matches.items()
+            ],
+            columns=["_truck_split_group", "Resolved SID"]
+        ),
+        pd.DataFrame(issues, columns=issue_columns)
+    )
 
 
 def _pack_order_lines(
@@ -1421,7 +1696,8 @@ def process_bol_files(
     planex_files,
     order_files=None,
     completed_orders=None,
-    original_planex_files=None
+    original_planex_files=None,
+    split_rows_for_matching=None
 ):
     ltl_qty_df, rdc_list_df, carrier_df, df_cube = load_reference_files()
 
@@ -1430,7 +1706,12 @@ def process_bol_files(
         accepted_only=False
     )
     df_upload_planex = updated_planex_all[
-        updated_planex_all["Shipment Status"].eq("Accepted")
+        updated_planex_all["Shipment Status"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .eq("accepted")
     ].copy()
     original_planex_all = None
     if original_planex_files:
@@ -1446,11 +1727,20 @@ def process_bol_files(
     for column in ["Purchase order no.", "Customer", "Material"]:
         df_upload[column] = df_upload[column].map(_normalize_open_order_value)
     planex_update_issues = pd.DataFrame()
+    matching_rows = split_rows_for_matching
+    if matching_rows is None:
+        matching_rows = df_upload
+    else:
+        matching_rows = matching_rows.copy()
+        for column in ["Purchase order no.", "Customer", "Material"]:
+            matching_rows[column] = matching_rows[column].map(
+                _normalize_open_order_value
+            )
     if original_planex_all is not None:
         planex_update_issues = build_planex_update_issues(
             original_planex_all,
             updated_planex_all,
-            set(df_upload["Purchase order no."].dropna())
+            set(matching_rows["Purchase order no."].dropna())
         )
 
     if "SID" not in df_upload.columns:
@@ -1460,27 +1750,55 @@ def process_bol_files(
         df_upload["SID"].str.lower().isin({"", "nan", "none"})
     )
 
-    planex_pairs = build_planex_po_pairs(df_upload_planex)
-    sid_counts = planex_pairs.groupby("Purchase order no.")["Shipment ID"].nunique()
-    ambiguous_pos = set(sid_counts[sid_counts > 1].index)
-    sid_by_po = (
-        planex_pairs[
-            ~planex_pairs["Purchase order no."].isin(ambiguous_pos)
-        ]
-        .drop_duplicates(subset=["Purchase order no."])
-        .rename(columns={"Shipment ID": "Planex SID"})
-    )
-    df_upload = df_upload.merge(
-        sid_by_po,
-        on="Purchase order no.",
-        how="left"
-    )
-    df_upload["SID"] = df_upload["Planex SID"]
-    df_upload.loc[
-        df_upload["Purchase order no."].isin(ambiguous_pos),
-        "SID"
-    ] = pd.NA
-    df_upload = df_upload.drop(columns=["Planex SID"])
+    if completed_orders is not None:
+        if "_truck_split_group" not in df_upload.columns:
+            raise ValueError(
+                "The completed truck split is missing its truck group identifiers."
+            )
+        if "_truck_split_group" not in matching_rows.columns:
+            raise ValueError(
+                "The truck split reconciliation rows are missing their group identifiers."
+            )
+        group_matches, planex_po_issues = reconcile_truck_groups_to_planex(
+            matching_rows,
+            updated_planex_all
+        )
+        df_upload = df_upload.merge(
+            group_matches,
+            on="_truck_split_group",
+            how="left"
+        )
+        df_upload["SID"] = df_upload["Resolved SID"]
+        df_upload = df_upload.drop(
+            columns=["Resolved SID", "_truck_split_group"],
+            errors="ignore"
+        )
+    else:
+        planex_po_issues = build_current_planex_po_issues(
+            df_upload,
+            updated_planex_all
+        )
+        planex_pairs = build_planex_po_pairs(df_upload_planex)
+        sid_counts = planex_pairs.groupby("Purchase order no.")["Shipment ID"].nunique()
+        ambiguous_pos = set(sid_counts[sid_counts > 1].index)
+        sid_by_po = (
+            planex_pairs[
+                ~planex_pairs["Purchase order no."].isin(ambiguous_pos)
+            ]
+            .drop_duplicates(subset=["Purchase order no."])
+            .rename(columns={"Shipment ID": "Planex SID"})
+        )
+        df_upload = df_upload.merge(
+            sid_by_po,
+            on="Purchase order no.",
+            how="left"
+        )
+        df_upload["SID"] = df_upload["Planex SID"]
+        df_upload.loc[
+            df_upload["Purchase order no."].isin(ambiguous_pos),
+            "SID"
+        ] = pd.NA
+        df_upload = df_upload.drop(columns=["Planex SID"])
     df_upload = df_upload[df_upload["SID"].notna()].reset_index(drop=True)
 
     df_copy = pd.merge(
@@ -1492,6 +1810,14 @@ def process_bol_files(
     )
     # pallet quantity
     df_copy["Pallet_qty"] = np.ceil(df_copy["Order Quantity"] / df_copy["Case_Pallet"])
+    if "Gross weight" not in df_copy.columns:
+        gross_weight_lbs = pd.to_numeric(
+            df_copy["Gross weight (lbs)"],
+            errors="coerce"
+        )
+        df_copy["Gross weight"] = (
+            gross_weight_lbs - df_copy["Pallet_qty"] * 46
+        ) / 2.205
 
     merged_df = pd.merge(
         df_copy,
@@ -1580,7 +1906,8 @@ def process_bol_files(
         df_upload_planex,
         df_copy,
         merged_df,
-        planex_update_issues
+        planex_update_issues,
+        planex_po_issues
     )
 
 
@@ -2044,7 +2371,8 @@ if has_current_analysis:
 st.subheader("Step 2: Complete and upload DN# values")
 st.caption(
     "Download the truck split workbook, fill in DN# for every order line, then upload "
-    "the completed workbook here. The completed workbook will be used to generate BOLs."
+    "the completed workbook here. You may add new PO rows and assign them to new trucks; "
+    "their SID will be matched from the updated Vendor Planex upload in Step 3."
 )
 completed_truck_file = st.file_uploader(
     "Completed truck split workbook",
@@ -2055,27 +2383,31 @@ completed_truck_file = st.file_uploader(
 
 completed_orders = None
 completed_order_issues = pd.DataFrame()
+split_rows_for_matching = None
 completed_workbook_ready = False
 if completed_truck_file is not None:
     try:
-        completed_orders, completed_order_issues = read_completed_truck_split_excel(
-            completed_truck_file
-        )
+        (
+            completed_orders,
+            completed_order_issues,
+            split_rows_for_matching
+        ) = read_completed_truck_split_excel(completed_truck_file)
         completed_workbook_ready = not completed_orders.empty
         if not completed_order_issues.empty:
             st.warning(
-                f"{len(completed_order_issues)} incomplete order line(s) will be skipped. "
-                "BOLs will still be generated for eligible lines."
+                f"{len(completed_order_issues)} incomplete order line(s) will be excluded "
+                "from BOLs. Lines with a Truck but no DN# are still included in truck "
+                "quantity matching."
             )
             st.dataframe(completed_order_issues, use_container_width=True)
         if completed_workbook_ready:
             st.success(
-                f"{len(completed_orders)} complete order line(s) are ready for BOL generation."
+                f"{len(completed_orders)} order line(s) with a truck and DN# are ready "
+                "for Vendor Planex matching."
             )
         else:
             st.warning(
-                "No complete order lines are available. Add a valid SID, Truck, and DN# "
-                "to at least one line to enable BOL generation."
+                "No order lines with an assigned Truck and DN# are available."
             )
     except ValueError as e:
         st.warning(str(e))
@@ -2084,9 +2416,9 @@ if completed_truck_file is not None:
 
 st.subheader("Step 3: Generate BOL files")
 st.caption(
-    "Upload the latest Vendor Planex export. Its current PO-to-SID associations and "
-    "Accepted status will be used for document generation; the completed truck split "
-    "continues to provide truck assignments and DN# values."
+    "Upload the latest Vendor Planex export. Each completed truck group is matched by "
+    "its PO set and total quantity to a current Accepted shipment; the updated Vendor "
+    "Planex supplies shipment details for the documents."
 )
 generation_planex_files = st.file_uploader(
     "Updated Vendor Planex CSV files for BOL generation",
@@ -2126,21 +2458,31 @@ if run:
                 df_upload_planex,
                 df_copy,
                 merged_df,
-                planex_update_issues
+                planex_update_issues,
+                planex_po_issues
             ) = process_bol_files(
                 generation_planex_files,
                 completed_orders=completed_orders,
-                original_planex_files=planex_files
+                original_planex_files=planex_files,
+                split_rows_for_matching=split_rows_for_matching
             )
             doc_buffers = generate_documents(df_bol, upload_merged)
             zip_buffer = create_zip_from_docs(doc_buffers)
             excel_report = create_excel_report(df_bol, upload_merged)
 
         st.success(f"Done. Generated {len(doc_buffers)} shipment document(s).")
+        if not planex_po_issues.empty:
+            st.warning(
+                f"{len(planex_po_issues)} truck group(s) could not be matched uniquely "
+                "to an Accepted shipment in the updated Vendor Planex and were excluded "
+                "from BOL generation."
+            )
+            st.dataframe(planex_po_issues, use_container_width=True)
         if not planex_update_issues.empty:
             st.warning(
                 f"{len(planex_update_issues)} change(s) from the original Vendor Planex "
-                "need review. BOLs use current Accepted shipments and PO-to-SID matches."
+                "need review. BOLs use current Accepted shipments and truck-group "
+                "PO/quantity matches."
             )
             st.dataframe(planex_update_issues, use_container_width=True)
 
