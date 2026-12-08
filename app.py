@@ -43,11 +43,13 @@ STACKABLE_MATERIAL_INDEX = {
     material: index
     for index, material in enumerate(sorted(STACKABLE_MATERIALS))
 }
-TRUCK_ANALYSIS_VERSION = 15
+TRUCK_ANALYSIS_VERSION = 16
 TRUCK_SPLIT_COLUMNS = [
     "SID",
     "DN#",
     "Truck",
+    "Carrier Code",
+    "Truck Type",
     "Purchase Order No",
     "Customer",
     "Name 1",
@@ -59,8 +61,10 @@ TRUCK_SPLIT_COLUMNS = [
     "Batch",
     "Sales unit",
     "Order Quantity",
-    "Gross weight (kg)",
+    "Confirmed Qty",
     "Gross weight (lbs)",
+    "Truck Total Quantity",
+    "Truck Total Pallet Count",
     "Truck Total Weight (lbs)",
     "Truck Total Cube (cu ft)",
     "Floor Units"
@@ -76,6 +80,7 @@ TRUCK_SPLIT_INPUT_COLUMNS = [
     "Batch",
     "Sales unit",
     "Order Quantity",
+    "Confirmed Qty",
     "Gross weight"
 ]
 
@@ -720,6 +725,10 @@ def _assign_floor_units_by_truck(split_rows):
 
 def _split_order_line_by_pallets(order_row, weight_limit):
     order_quantity = pd.to_numeric(order_row.get("Order Quantity"), errors="coerce")
+    confirmed_quantity = pd.to_numeric(
+        order_row.get("Confirmed Qty"),
+        errors="coerce"
+    )
     case_pallet = pd.to_numeric(order_row.get("Case_Pallet"), errors="coerce")
     gross_weight_kg = pd.to_numeric(order_row.get("Gross weight"), errors="coerce")
     if (
@@ -771,6 +780,11 @@ def _split_order_line_by_pallets(order_row, weight_limit):
             ):
                 selected_line = {
                     "Order Quantity": quantity,
+                    "Confirmed Qty": (
+                        confirmed_quantity * quantity / order_quantity
+                        if pd.notna(confirmed_quantity)
+                        else confirmed_quantity
+                    ),
                     "Gross weight": gross_kg,
                     "Pallet_qty": actual_pallets,
                     "Weight (lbs)": weight_lbs,
@@ -801,7 +815,13 @@ def _truck_group_identifier(row):
     return "ORDER:" + str(row.name)
 
 
-def build_truck_split_output(order_weights, planex_pairs, ambiguous_pos, truck_summary):
+def build_truck_split_output(
+    order_weights,
+    planex_pairs,
+    ambiguous_pos,
+    truck_summary,
+    rdc_list_df
+):
     missing_columns = [
         column for column in TRUCK_SPLIT_INPUT_COLUMNS
         if column not in order_weights.columns
@@ -974,8 +994,47 @@ def build_truck_split_output(order_weights, planex_pairs, ambiguous_pos, truck_s
         )
     split_rows["SID"] = split_rows["Shipment ID"].fillna("")
     split_rows["DN#"] = ""
-    split_rows["Gross weight (kg)"] = split_rows["Gross weight"]
     split_rows["Gross weight (lbs)"] = split_rows["Weight (lbs)"].round().astype("Int64")
+    summary_by_sid = truck_summary.set_index("Shipment ID")
+    split_rows["Carrier Code"] = split_rows["SID"].map(
+        summary_by_sid["Carrier Code"]
+    ).fillna("")
+    split_rows["Destination ID"] = split_rows["SID"].map(
+        summary_by_sid["Destination ID"]
+    ).fillna("")
+    dfc_destination_ids = set(
+        rdc_list_df.loc[
+            rdc_list_df["RDC names"].astype(str).str.contains(
+                "DFC",
+                case=False,
+                na=False
+            ),
+            "Codice RDC"
+        ].map(_normalize_open_order_value).dropna()
+    )
+    destination_ids = split_rows["Destination ID"].fillna("").astype(str).map(
+        lambda value: {
+            item.strip()
+            for item in value.split(",")
+            if item.strip()
+        }
+    )
+    name_1 = split_rows["Name 1"].fillna("").astype(str).str.upper()
+    split_rows["Truck Type"] = np.select(
+        [
+            destination_ids.map(lambda values: bool(values & dfc_destination_ids)),
+            name_1.str.contains("IFC", regex=False),
+            name_1.str.contains("RDC", regex=False)
+        ],
+        ["DFC", "IFC", "RDC"],
+        default=""
+    )
+    split_rows["Truck Total Quantity"] = split_rows.groupby(
+        ["_truck_group", "Truck"]
+    )["Order Quantity"].transform("sum")
+    split_rows["Truck Total Pallet Count"] = split_rows.groupby(
+        ["_truck_group", "Truck"]
+    )["Pallet_qty"].transform("sum").astype("Int64")
     truck_weight_totals = split_rows.groupby(
         ["_truck_group", "Truck"]
     )["Gross weight (lbs)"].transform(
@@ -994,7 +1053,14 @@ def build_truck_split_output(order_weights, planex_pairs, ambiguous_pos, truck_s
     return split_rows.reindex(columns=TRUCK_SPLIT_COLUMNS)
 
 
-def build_truck_load_summary(df_planex, df_orders, ltl_qty_df, carrier_df, df_cube):
+def build_truck_load_summary(
+    df_planex,
+    df_orders,
+    ltl_qty_df,
+    carrier_df,
+    df_cube,
+    rdc_list_df
+):
     planex_pairs = build_planex_po_pairs(df_planex)
 
     orders = df_orders.copy()
@@ -1104,12 +1170,16 @@ def build_truck_load_summary(df_planex, df_orders, ltl_qty_df, carrier_df, df_cu
         .rename(columns={"Floor Units": "Total FUs"})
     )
 
-    shipment_carriers = df_planex[["Shipment ID", "Carrier Code"]].copy()
+    shipment_carriers = df_planex[
+        ["Shipment ID", "Carrier Code", "Destination ID"]
+    ].copy()
     shipment_carriers["Shipment ID"] = shipment_carriers["Shipment ID"].astype(str).str.strip()
     shipment_carriers["Carrier Code"] = shipment_carriers["Carrier Code"].astype(str).str.strip()
+    shipment_carriers["Destination ID"] = (
+        shipment_carriers["Destination ID"].map(_normalize_open_order_value)
+    )
     shipment_carriers = shipment_carriers[
         ~shipment_carriers["Shipment ID"].str.lower().isin({"", "nan", "none"})
-        & ~shipment_carriers["Carrier Code"].str.lower().isin({"", "nan", "none"})
     ].drop_duplicates()
 
     carrier_types = carrier_df[["SCAC Code", "Type of Carr"]].copy()
@@ -1137,7 +1207,8 @@ def build_truck_load_summary(df_planex, df_orders, ltl_qty_df, carrier_df, df_cu
         .groupby("Shipment ID", as_index=False)
         .agg({
             "Carrier Code": lambda values: format_values(values, "Unmapped"),
-            "Type of Carr": lambda values: format_values(values, "Unmapped")
+            "Type of Carr": lambda values: format_values(values, "Unmapped"),
+            "Destination ID": lambda values: format_values(values, "")
         })
     )
 
@@ -1237,7 +1308,8 @@ def build_truck_load_summary(df_planex, df_orders, ltl_qty_df, carrier_df, df_cu
         order_weights,
         planex_pairs,
         ambiguous_pos,
-        truck_summary
+        truck_summary,
+        rdc_list_df
     )
 
     issues = [
@@ -1766,7 +1838,7 @@ if analyze:
     else:
         try:
             with st.spinner("Matching POs and calculating truck weights and Floor Units..."):
-                ltl_qty_df, _, carrier_df, df_cube = load_reference_files()
+                ltl_qty_df, rdc_list_df, carrier_df, df_cube = load_reference_files()
                 df_all_planex = read_multiple_planex_csv(planex_files, accepted_only=False)
                 df_all_orders = read_multiple_open_orders_excel(
                     order_files,
@@ -1781,7 +1853,8 @@ if analyze:
                     df_all_orders,
                     ltl_qty_df,
                     carrier_df,
-                    df_cube
+                    df_cube,
+                    rdc_list_df
                 )
 
             st.session_state["truck_analysis_signature"] = input_signature
