@@ -355,7 +355,9 @@ def read_multiple_open_orders_excel(order_files, bol_rows_only=True):
         ]
         temp = temp.rename(columns={
             "Sales Doc.": "Sales document",
-            "SU": "Sales unit"
+            "SU": "Sales unit",
+            "Confirmed Quantity": "Confirmed Qty",
+            "Document Date": "Doc. Date"
         })
         for col in cols_as_str.keys():
             if col in temp.columns:
