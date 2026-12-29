@@ -768,15 +768,46 @@ def reconcile_truck_groups_to_planex(truck_rows, updated_planex):
     ).groupby("Shipment ID")["Shipment Status"].agg(
         lambda values: sorted(set(values))
     )
+    ifc_sids = set(
+        updated_planex.loc[
+            updated_planex["Destination ID"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .eq("XD16"),
+            "Shipment ID"
+        ].map(_normalize_open_order_value)
+    )
+    ifc_sids.discard(pd.NA)
+
+    reconciliation_groups = []
+    for row_index, row in truck_rows.iterrows():
+        sid = _normalize_open_order_value(row.get("SID"))
+        truck = _normalize_open_order_value(row.get("Truck"))
+        original_group = row.get("_truck_split_group")
+        if (
+            pd.notna(sid)
+            and sid in ifc_sids
+            and pd.notna(truck)
+        ):
+            reconciliation_group = ("IFC", sid, truck)
+        else:
+            reconciliation_group = ("ORIGINAL", original_group)
+        reconciliation_groups.append(reconciliation_group)
+    reconciliation_groups = pd.Series(
+        reconciliation_groups,
+        index=truck_rows.index,
+        dtype="object"
+    )
 
     group_matches = {}
     group_candidates = {}
     group_details = {}
-    for group_id, rows in truck_rows.groupby(
-        "_truck_split_group",
-        dropna=False,
+    for reconciliation_group, rows in truck_rows.groupby(
+        reconciliation_groups,
         sort=False
     ):
+        original_group_ids = rows["_truck_split_group"].dropna().unique()
         purchase_orders = frozenset(
             rows["Purchase order no."].dropna().astype(str).str.strip()
         )
@@ -806,8 +837,9 @@ def reconcile_truck_groups_to_planex(truck_rows, updated_planex):
             candidate["Shipment ID"]
             for candidate in matching_candidates
         })
-        group_candidates[group_id] = matching_sids
-        group_details[group_id] = {
+        group_candidates[reconciliation_group] = matching_sids
+        group_details[reconciliation_group] = {
+            "Original Group IDs": set(original_group_ids),
             "Truck": ", ".join(sorted(rows["Truck"].dropna().astype(str).unique())),
             "Previous SID": ", ".join(sorted(rows["SID"].dropna().astype(str).unique())),
             "Purchase Order(s)": ", ".join(sorted(purchase_orders)),
@@ -816,13 +848,13 @@ def reconcile_truck_groups_to_planex(truck_rows, updated_planex):
         }
 
     groups_by_sid = {}
-    for group_id, shipment_ids in group_candidates.items():
+    for reconciliation_group, shipment_ids in group_candidates.items():
         for shipment_id in shipment_ids:
-            groups_by_sid.setdefault(shipment_id, []).append(group_id)
+            groups_by_sid.setdefault(shipment_id, []).append(reconciliation_group)
 
     issues = []
-    for group_id, shipment_ids in group_candidates.items():
-        details = group_details[group_id]
+    for reconciliation_group, shipment_ids in group_candidates.items():
+        details = group_details[reconciliation_group]
         issue = None
         reported_sids = shipment_ids
         if details["Truck Total Quantity"] is None:
@@ -869,7 +901,8 @@ def reconcile_truck_groups_to_planex(truck_rows, updated_planex):
             issue = "Accepted Vendor Planex shipment also matches another truck group"
 
         if issue is None:
-            group_matches[group_id] = shipment_ids[0]
+            for original_group_id in details["Original Group IDs"]:
+                group_matches[original_group_id] = shipment_ids[0]
             continue
 
         issues.append({
@@ -884,8 +917,8 @@ def reconcile_truck_groups_to_planex(truck_rows, updated_planex):
     return (
         pd.DataFrame(
             [
-                {"_truck_split_group": group_id, "Resolved SID": shipment_id}
-                for group_id, shipment_id in group_matches.items()
+                {"_truck_split_group": original_group_id, "Resolved SID": shipment_id}
+                for original_group_id, shipment_id in group_matches.items()
             ],
             columns=["_truck_split_group", "Resolved SID"]
         ),
